@@ -17,8 +17,12 @@ use std::{
 };
 
 use memchr::memchr_iter;
+#[cfg(all(feature = "i18n-collator", not(target_os = "wasi")))]
+use rayon::{iter::ParallelIterator, slice::ParallelSlice};
 use self_cell::self_cell;
 use uucore::error::UResult;
+#[cfg(feature = "i18n-collator")]
+use uucore::i18n::collator::compute_sort_key_utf8;
 use uucore::numeric_str_cmp::NumInfo;
 
 use crate::{GeneralBigDecimalParseResult, GlobalSettings, Line, SortError};
@@ -26,6 +30,17 @@ use crate::{GeneralBigDecimalParseResult, GlobalSettings, Line, SortError};
 const ALLOC_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_TOKEN_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOKEN_BUFFER_ELEMS: usize = MAX_TOKEN_BUFFER_BYTES / size_of::<Range<usize>>();
+
+/// Chunks with fewer lines than this build their collation keys on the reader thread.
+#[cfg(all(feature = "i18n-collator", not(target_os = "wasi")))]
+const PARALLEL_KEYS_MIN_LINES: usize = 1024;
+/// Collation keys are built this many lines at a time, so that only one window's worth of
+/// per-batch key buffers exists before being appended to the chunk's arena.
+#[cfg(all(feature = "i18n-collator", not(target_os = "wasi")))]
+const PARALLEL_KEYS_WINDOW_LINES: usize = 64 * 1024;
+/// Lines handed to a single rayon task within a window.
+#[cfg(all(feature = "i18n-collator", not(target_os = "wasi")))]
+const PARALLEL_KEYS_BATCH_LINES: usize = 4 * 1024;
 
 self_cell!(
     /// The chunk that is passed around between threads.
@@ -314,6 +329,27 @@ fn parse_lines<'a>(
     if settings.precomputed.whole_line_numeric {
         line_data.line_num_floats.reserve(estimated);
     }
+    #[cfg(feature = "i18n-collator")]
+    if settings.precomputed.fast_locale_collation {
+        // Whole-line locale sort: the only per-line data is the collation key, which does
+        // not depend on any other line. Split first, then build the keys as a separate pass
+        // so that it can run on all cores for large chunks.
+        let mut start = 0usize;
+        for (index, sep_idx) in memchr_iter(separator, read).enumerate() {
+            lines.push(Line {
+                line: &read[start..sep_idx],
+                index,
+            });
+            start = sep_idx + 1;
+        }
+        lines.push(Line {
+            line: &read[start..],
+            index: lines.len(),
+        });
+        compute_collation_keys(lines, line_data);
+        *line_count_hint = lines.len();
+        return;
+    }
     let mut start = 0usize;
     let mut index = 0usize;
     for sep_idx in memchr_iter(separator, read) {
@@ -325,6 +361,47 @@ fn parse_lines<'a>(
     let line = &read[start..];
     lines.push(Line::create(line, index, line_data, token_buffer, settings));
     *line_count_hint = exact_line_count.unwrap_or(index + 1);
+}
+
+/// Append the collation key of every line in `lines` to `line_data`, in order.
+///
+/// The resulting arena is identical to computing the keys one line at a time, so
+/// comparisons downstream stay plain byte comparisons of the keys.
+#[cfg(feature = "i18n-collator")]
+fn compute_collation_keys(lines: &[Line<'_>], line_data: &mut LineData<'_>) {
+    let buffer = &mut line_data.collation_key_buffer;
+    let ends = &mut line_data.collation_key_ends;
+    ends.reserve(lines.len());
+
+    // WASI has no threads (see `sort_by`), and with a single thread there is nothing to gain.
+    #[cfg(not(target_os = "wasi"))]
+    if lines.len() >= PARALLEL_KEYS_MIN_LINES && rayon::current_num_threads() > 1 {
+        for window in lines.chunks(PARALLEL_KEYS_WINDOW_LINES) {
+            let batches: Vec<(Vec<u8>, Vec<usize>)> = window
+                .par_chunks(PARALLEL_KEYS_BATCH_LINES)
+                .map(|batch| {
+                    let mut keys = Vec::new();
+                    let mut batch_ends = Vec::with_capacity(batch.len());
+                    for line in batch {
+                        compute_sort_key_utf8(line.line, &mut keys);
+                        batch_ends.push(keys.len());
+                    }
+                    (keys, batch_ends)
+                })
+                .collect();
+            for (keys, batch_ends) in batches {
+                let offset = buffer.len();
+                buffer.extend_from_slice(&keys);
+                ends.extend(batch_ends.into_iter().map(|end| offset + end));
+            }
+        }
+        return;
+    }
+
+    for line in lines {
+        compute_sort_key_utf8(line.line, buffer);
+        ends.push(buffer.len());
+    }
 }
 
 /// Read from `file` into `buffer`.

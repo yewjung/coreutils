@@ -4050,6 +4050,47 @@ fn test_locale_complex_utf8_sorting() {
 }
 
 #[test]
+#[uutests::wasi_ignore(NoLocaleData)]
+fn test_locale_whole_line_parallel_collation_keys() {
+    // Enough lines to take the parallel collation key path (#16831) and to span
+    // more than one 64k-line window. The words are in a non-repeating order, so a
+    // key that lands at the wrong line would put that line in the wrong place.
+    const WORDS: [&str; 8] = ["a", "A", "b", "B", "e", "E", "é", "É"];
+    const LINES: usize = 70_000;
+
+    let mut counts = [0usize; WORDS.len()];
+    let mut input = String::new();
+    let mut state: u32 = 0x1234_5678;
+    for _ in 0..LINES {
+        // xorshift32: a fixed, non-periodic (within LINES) sequence of words
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let word = state as usize % WORDS.len();
+        counts[word] += 1;
+        input.push_str(WORDS[word]);
+        input.push('\n');
+    }
+    // WORDS is already in en_US.UTF-8 collation order.
+    let mut expected = String::new();
+    for (word, count) in WORDS.iter().zip(counts) {
+        for _ in 0..count {
+            expected.push_str(word);
+            expected.push('\n');
+        }
+    }
+
+    for parallel in ["--parallel=1", "--parallel=4"] {
+        new_ucmd!()
+            .env("LC_ALL", "en_US.UTF-8")
+            .arg(parallel)
+            .pipe_in(input.clone())
+            .succeeds()
+            .stdout_only(&expected);
+    }
+}
+
+#[test]
 fn test_locale_posix_sort_debug_message() {
     new_ucmd!()
         .env("LC_ALL", "C")
